@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Photo to PDF / JPEG</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<meta name="apple-mobile-web-app-title" content="Photo PDF">
+<meta name="theme-color" content="#075e54">
+<meta name="claude:search" content="Turns photos into one PDF or one long JPEG under 980 KB. Add, crop, rotate and reorder pictures and add a cover page. Also called an image to PDF converter.">
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;background:#eef2f5;color:#17212b;padding-bottom:30px}
+header{background:#075e54;color:#fff;padding:14px;text-align:center;font-weight:700;font-size:18px}
+main{max-width:640px;margin:auto;padding:10px}
+section{background:#fff;border-radius:12px;padding:12px;margin-bottom:10px}
+h2{font-size:15px;margin:0 0 8px}
+button,.btn{border:0;border-radius:8px;background:#e3e8ed;color:#17212b;padding:10px 12px;font-size:14px;font-weight:600;cursor:pointer}
+.primary{background:#128c7e;color:#fff}
+.wide{display:block;width:100%;text-align:center;margin-top:8px}
+input[type=text],select{width:100%;padding:10px;margin:4px 0;border:1px solid #cbd3da;border-radius:8px;font-size:15px;background:#fff;color:#17212b}
+#list{display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:8px;margin-top:8px}
+.card{border:1px solid #d5dde3;border-radius:10px;padding:6px;background:#fafbfc}
+.card.over{border:2px dashed #128c7e}
+.card img{width:100%;height:150px;object-fit:contain;background:#dde3e8;border-radius:6px}
+.tools{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-top:4px}
+.tools button{padding:8px 0}
+label{font-size:13px;font-weight:600}
+#modal{position:fixed;inset:0;background:#000e;display:none;flex-direction:column;align-items:center;justify-content:center;z-index:9;padding:10px}
+#stage{position:relative;touch-action:none;user-select:none}
+#stage canvas{display:block}
+#clip{position:absolute;inset:0;overflow:hidden}
+#box{position:absolute;border:2px solid #fff;box-shadow:0 0 0 2000px #0008;cursor:move}
+.h{position:absolute;width:34px;height:34px;border-radius:50%;background:#25d366;border:3px solid #fff}
+#modal .row{display:flex;gap:8px;margin-top:22px}
+#status{font-size:14px;margin-top:8px;font-weight:600}
+#preview{max-width:100%;max-height:420px;display:block;margin:8px auto;border:1px solid #ccc}
+.hide{display:none!important}
+</style>
+</head>
+<body>
+<header>Photo PDF</header>
+<main>
+<div id="noJS" style="background:#c62828;color:#fff;padding:12px;border-radius:10px;margin-bottom:10px;font-weight:700">⚠️ The app is not running in this viewer. Save the file, then open it in Chrome (Android) or a browser.</div>
+<section>
+  <h2>1. Add photos</h2>
+  <label class="btn primary wide">➕ Select Photos<input id="files" type="file" accept="image/*" multiple hidden></label>
+  <div id="loadStatus" style="font-weight:600;margin-top:8px"></div>
+  <div id="list"></div>
+  <button id="clear" class="wide hide">Remove all</button>
+</section>
+<section>
+  <h2>2. Cover page</h2>
+  <label><input type="checkbox" id="useCover"> Add cover page</label>
+  <div id="coverBox" class="hide">
+    <input type="text" id="cTitle" placeholder="Title">
+    <input type="text" id="cSub" placeholder="Subtitle">
+    <input type="text" id="cName" placeholder="Name / details">
+    <input type="text" id="cDate" placeholder="Date">
+    <select id="cColor"><option value="#075e54">Green</option><option value="#12355b">Blue</option><option value="#7a1f2b">Maroon</option><option value="#222222">Black</option></select>
+    <label class="btn wide">Add logo / cover photo (optional)<input id="logo" type="file" accept="image/*" hidden></label>
+    <button id="noLogo" class="wide hide">Remove logo</button>
+  </div>
+</section>
+<section>
+  <h2>3. Create file (maximum 980 KB)</h2>
+  <select id="format">
+    <option value="pdf">PDF – one photo per page (A4)</option>
+    <option value="jpg1">Single JPEG – one below another</option>
+    <option value="jpg2">Single JPEG – 2 per row</option>
+  </select>
+  <input type="text" id="fname" placeholder="File name (optional)">
+  <button id="make" class="primary wide">⚙️ Create</button>
+  <div id="status"></div>
+  <img id="preview" class="hide" alt="Preview">
+  <a id="download" class="btn primary wide hide">⬇️ Download</a>
+  <button id="share" class="wide hide">📤 Share</button>
+</section>
+</main>
+
+<div id="modal">
+  <div id="stage">
+    <div id="clip"><div id="box"></div></div>
+  </div>
+  <div class="row">
+    <button id="cancel">Cancel</button>
+    <button id="reset">Full photo</button>
+    <button id="apply" class="primary">✔ Crop</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+document.getElementById('noJS').remove();
+const LIMIT = 980000;            // bytes; stays within 980 KB
+const $ = id => document.getElementById(id);
+let photos = [], logo = null, outURL = null, outFile = null, saver = null;
+// inside claude.ai the page must save through the downloads capability
+if (window.claude?.use) claude.use('downloads').then(d => saver = d);
+
+const readURL = file => new Promise((ok, fail) => {
+  const r = new FileReader();
+  r.onload = () => ok(r.result); r.onerror = () => fail(new Error('cannot read file'));
+  r.readAsDataURL(file);
+});
+const readImg = url => new Promise((ok, fail) => {
+  const img = new Image();
+  img.onload = () => ok(img); img.onerror = () => fail(new Error('unsupported picture'));
+  img.src = url;
+});
+async function load(file){
+  let img;
+  try { img = await createImageBitmap(file, {imageOrientation:'from-image'}); }
+  catch { img = await readImg(await readURL(file)); }
+  const k = Math.min(1, 2400 / Math.max(img.width, img.height));
+  const c = canvas(img.width * k, img.height * k);
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+  if (img.close) img.close();
+  return c;
+}
+function canvas(w, h){
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h));
+  const x = c.getContext('2d');
+  x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
+  x.imageSmoothingQuality = 'high';
+  return c;
+}
+function cropped(p){
+  const r = p.crop, s = p.src;
+  const c = canvas(r.w * s.width, r.h * s.height);
+  c.getContext('2d').drawImage(s, r.x*s.width, r.y*s.height, r.w*s.width, r.h*s.height, 0, 0, c.width, c.height);
+  return c;
+}
+function thumb(p){
+  const c = cropped(p), k = Math.min(1, 320 / Math.max(c.width, c.height));
+  const t = canvas(c.width*k, c.height*k);
+  t.getContext('2d').drawImage(c, 0, 0, t.width, t.height);
+  p.thumb = t.toDataURL('image/jpeg', .8);
+}
+function stale(){
+  $('download').classList.add('hide'); $('share').classList.add('hide');
+  $('preview').classList.add('hide'); $('status').textContent = '';
+}
+
+/* ---------- list and ordering ---------- */
+let dragFrom = null;
+function move(from, to){
+  if (to < 0 || to >= photos.length || from === to) return;
+  photos.splice(to, 0, photos.splice(from, 1)[0]);
+  stale(); render();
+}
+function render(){
+  const list = $('list'); list.innerHTML = '';
+  photos.forEach((p, i) => {
+    const d = document.createElement('div');
+    d.className = 'card'; d.draggable = true;
+    d.innerHTML = `<img src="${p.thumb}" alt="Photo ${i+1}">
+      <select aria-label="Position">${photos.map((_, n) => `<option value="${n}" ${n===i?'selected':''}>Position ${n+1}</option>`).join('')}</select>
+      <div class="tools"><button title="Move earlier">⬅️</button><button title="Crop">✂️</button><button title="Move later">➡️</button>
+      <button title="Rotate">🔄</button><span></span><button title="Delete">🗑️</button></div>`;
+    const b = d.querySelectorAll('button');
+    b[0].onclick = () => move(i, i-1);
+    b[1].onclick = () => openCrop(i);
+    b[2].onclick = () => move(i, i+1);
+    b[3].onclick = () => rotate(p);
+    b[4].onclick = () => { photos.splice(i, 1); stale(); render(); };
+    d.querySelector('select').onchange = e => move(i, +e.target.value);
+    d.ondragstart = () => dragFrom = i;
+    d.ondragover = e => { e.preventDefault(); d.classList.add('over'); };
+    d.ondragleave = () => d.classList.remove('over');
+    d.ondrop = e => { e.preventDefault(); if (dragFrom !== null) move(dragFrom, i); dragFrom = null; };
+    list.appendChild(d);
+  });
+  $('clear').classList.toggle('hide', !photos.length);
+}
+function rotate(p){
+  const s = cropped(p), c = canvas(s.height, s.width), x = c.getContext('2d');
+  x.translate(c.width, 0); x.rotate(Math.PI/2); x.drawImage(s, 0, 0);
+  p.src = c; p.crop = {x:0, y:0, w:1, h:1}; thumb(p); stale(); render();
+}
+$('files').onchange = async e => {
+  const files = [...e.target.files]; e.target.value = ''; stale();
+  const bad = [];
+  for (let i = 0; i < files.length; i++){
+    $('loadStatus').textContent = `Loading ${i+1} of ${files.length}…`;
+    try {
+      const p = {src: await load(files[i]), crop:{x:0, y:0, w:1, h:1}};
+      thumb(p); photos.push(p); render();
+    } catch (err) { bad.push(`${files[i].name} (${err.message})`); }
+  }
+  $('loadStatus').textContent = bad.length ? '❌ Could not open: ' + bad.join(', ') : `✅ ${photos.length} photo(s) added`;
+};
+$('clear').onclick = () => { photos = []; $('loadStatus').textContent = ''; stale(); render(); };
+
+/* ---------- crop ---------- */
+let cur = null, rect = null, view = null, drag = null;
+const box = $('box');
+['nw','ne','sw','se'].forEach(k => {
+  const h = document.createElement('div'); h.className = 'h'; h.dataset.k = k;
+  h.style[k[0]==='n'?'top':'bottom'] = '-17px';
+  h.style[k[1]==='w'?'left':'right'] = '-17px';
+  box.appendChild(h);
+});
+// handles sit outside the clipped shade, so give the clip a visible overflow for them
+$('clip').style.overflow = 'visible';
+$('modal').style.overflow = 'hidden';
+function openCrop(i){
+  cur = photos[i]; rect = {...cur.crop};
+  $('modal').style.display = 'flex';
+  const s = cur.src, k = Math.min((innerWidth-50)/s.width, (innerHeight-140)/s.height);
+  view = canvas(s.width*k, s.height*k);
+  view.getContext('2d').drawImage(s, 0, 0, view.width, view.height);
+  const old = $('stage').querySelector('canvas'); if (old) old.remove();
+  $('stage').prepend(view); paint();
+}
+function paint(){
+  Object.assign(box.style, {left:rect.x*view.width+'px', top:rect.y*view.height+'px',
+    width:rect.w*view.width+'px', height:rect.h*view.height+'px'});
+}
+box.onpointerdown = e => {
+  e.preventDefault(); box.setPointerCapture(e.pointerId);
+  drag = {k: e.target.dataset.k || 'move', x: e.clientX, y: e.clientY, r: {...rect}};
+};
+box.onpointermove = e => {
+  if (!drag) return;
+  const dx = (e.clientX-drag.x)/view.width, dy = (e.clientY-drag.y)/view.height, o = drag.r;
+  const cl = (v, a, b) => Math.max(a, Math.min(b, v)), min = .05;
+  if (drag.k === 'move') rect = {x:cl(o.x+dx, 0, 1-o.w), y:cl(o.y+dy, 0, 1-o.h), w:o.w, h:o.h};
+  else {
+    let x1 = o.x, y1 = o.y, x2 = o.x+o.w, y2 = o.y+o.h;
+    if (drag.k[1]==='w') x1 = cl(x1+dx, 0, Math.max(0, x2-min)); else x2 = cl(x2+dx, Math.min(1, x1+min), 1);
+    if (drag.k[0]==='n') y1 = cl(y1+dy, 0, Math.max(0, y2-min)); else y2 = cl(y2+dy, Math.min(1, y1+min), 1);
+    rect = {x:x1, y:y1, w:x2-x1, h:y2-y1};
+  }
+  paint();
+};
+box.onpointerup = box.onpointercancel = () => drag = null;
+$('cancel').onclick = () => $('modal').style.display = 'none';
+$('reset').onclick = () => { rect = {x:0, y:0, w:1, h:1}; paint(); };
+$('apply').onclick = () => { cur.crop = rect; thumb(cur); $('modal').style.display = 'none'; stale(); render(); };
+
+/* ---------- cover ---------- */
+$('useCover').onchange = e => { $('coverBox').classList.toggle('hide', !e.target.checked); stale(); };
+$('logo').onchange = async e => {
+  const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+  try { logo = await load(f); $('noLogo').classList.remove('hide'); stale(); }
+  catch { $('loadStatus').textContent = '❌ Could not open the logo picture.'; }
+};
+$('noLogo').onclick = () => { logo = null; $('noLogo').classList.add('hide'); stale(); };
+['cTitle','cSub','cName','cDate','cColor','format','fname'].forEach(id => $(id).addEventListener('input', stale));
+
+function wrap(x, text, max){
+  const lines = []; let line = '';
+  for (let word of text.split(/\s+/).filter(Boolean)){
+    const t = line ? line + ' ' + word : word;
+    if (x.measureText(t).width <= max) { line = t; continue; }
+    if (line) lines.push(line);
+    while (x.measureText(word).width > max){
+      let n = word.length - 1;
+      while (n > 1 && x.measureText(word.slice(0, n)).width > max) n--;
+      lines.push(word.slice(0, n)); word = word.slice(n);
+    }
+    line = word;
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+function cover(){
+  const c = canvas(1240, 1754), x = c.getContext('2d'), col = $('cColor').value;
+  x.strokeStyle = col; x.lineWidth = 14; x.strokeRect(45, 45, 1150, 1664);
+  x.fillStyle = col; x.fillRect(75, 75, 1090, 36);
+  x.textAlign = 'center';
+  let y = 230;
+  if (logo){
+    const k = Math.min(700/logo.width, 500/logo.height);
+    x.drawImage(logo, 620 - logo.width*k/2, y, logo.width*k, logo.height*k);
+    y += logo.height*k + 80;
+  } else y = 560;
+  [['cTitle', 80, 'bold', col], ['cSub', 50, '', '#333'], ['cName', 44, '', '#333'], ['cDate', 38, '', '#666']]
+  .forEach(([id, size, weight, color]) => {
+    const t = $(id).value.trim(); if (!t) return;
+    x.font = `${weight} ${size}px sans-serif`; x.fillStyle = color;
+    for (const line of wrap(x, t, 1000)){ y += size*1.3; if (y < 1680) x.fillText(line, 620, y); }
+    y += 40;
+  });
+  return c;
+}
+
+/* ---------- output ---------- */
+const toBlob = (c, q) => new Promise((ok, fail) =>
+  c.toBlob(b => b ? ok(b) : fail(new Error('Phone ran out of memory. Use fewer photos.')), 'image/jpeg', q));
+
+function pageCanvas(src, scale){
+  const land = src.width > src.height;
+  const W = (land ? 1754 : 1240) * scale, H = (land ? 1240 : 1754) * scale;
+  const c = canvas(W, H), m = 30*scale;
+  const k = Math.min((c.width-2*m)/src.width, (c.height-2*m)/src.height);
+  c.getContext('2d').drawImage(src, (c.width-src.width*k)/2, (c.height-src.height*k)/2, src.width*k, src.height*k);
+  return c;
+}
+function sheet(items, cols, scale){
+  const W = 1400, gap = 16, cw = (W - gap*(cols+1)) / cols;
+  const rows = [];
+  let i = 0;
+  if ($('useCover').checked) rows.push([{c: items[i++], w: W - 2*gap}]);
+  while (i < items.length) rows.push(items.slice(i, i += cols).map(c => ({c, w: cw})));
+  const hs = rows.map(r => Math.max(...r.map(o => o.c.height * o.w / o.c.width)));
+  const H = hs.reduce((a, b) => a + b + gap, gap);
+  // keep within mobile canvas limits
+  const k = Math.min(scale, Math.sqrt(12e6/(W*H)), 16000/H);
+  const out = canvas(W*k, H*k), x = out.getContext('2d');
+  x.imageSmoothingQuality = 'high';
+  let y = gap;
+  rows.forEach((r, n) => {
+    r.forEach((o, j) => x.drawImage(o.c, (gap + j*(cw+gap))*k, y*k, o.w*k, o.c.height*o.w/o.c.width*k));
+    y += hs[n] + gap;
+  });
+  return out;
+}
+function makePDF(pages){
+  const enc = new TextEncoder(), parts = [], offs = [];
+  let len = 0;
+  const add = d => { const b = typeof d === 'string' ? enc.encode(d) : d; parts.push(b); len += b.length; };
+  const obj = (n, body) => { offs[n] = len; add(`${n} 0 obj\n`); body.forEach(add); add('\nendobj\n'); };
+  add('%PDF-1.4\n');
+  obj(1, ['<</Type/Catalog/Pages 2 0 R>>']);
+  obj(2, [`<</Type/Pages/Count ${pages.length}/Kids[${pages.map((_, i) => `${3+i*3} 0 R`).join(' ')}]>>`]);
+  pages.forEach((p, i) => {
+    const n = 3 + i*3, land = p.w > p.h, W = land ? 842 : 595, H = land ? 595 : 842;
+    const cmd = `q ${W} 0 0 ${H} 0 0 cm /I Do Q`;
+    obj(n, [`<</Type/Page/Parent 2 0 R/MediaBox[0 0 ${W} ${H}]/Resources<</XObject<</I ${n+2} 0 R>>>>/Contents ${n+1} 0 R>>`]);
+    obj(n+1, [`<</Length ${cmd.length}>>\nstream\n${cmd}\nendstream`]);
+    obj(n+2, [`<</Type/XObject/Subtype/Image/Width ${p.w}/Height ${p.h}/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode/Length ${p.data.length}>>\nstream\n`, p.data, '\nendstream']);
+  });
+  const xref = len, count = 3 + pages.length*3;
+  add(`xref\n0 ${count}\n0000000000 65535 f \n`);
+  for (let n = 1; n < count; n++) add(String(offs[n]).padStart(10, '0') + ' 00000 n \n');
+  add(`trailer\n<</Size ${count}/Root 1 0 R>>\nstartxref\n${xref}\n%%EOF`);
+  return new Blob(parts, {type:'application/pdf'});
+}
+async function build(format, items, scale, q){
+  if (format !== 'pdf') return toBlob(sheet(items, format === 'jpg2' ? 2 : 1, scale), q);
+  const pages = [];
+  for (const src of items){
+    const c = pageCanvas(src, scale);
+    pages.push({w:c.width, h:c.height, data:new Uint8Array(await (await toBlob(c, q)).arrayBuffer())});
+    c.width = c.height = 1;
+  }
+  return makePDF(pages);
+}
+/* Highest resolution whose file fits at good quality, then the best quality that fits. */
+async function fit(format, items){
+  let scale = 1.2;
+  for (let step = 0; step < 14; step++, scale *= .85){
+    const floor = step < 9 ? .68 : .5;
+    let best = await build(format, items, scale, floor);
+    if (best.size > LIMIT) continue;
+    let lo = floor, hi = .95;
+    for (let i = 0; i < 5; i++){
+      const q = (lo+hi)/2, b = await build(format, items, scale, q);
+      if (b.size <= LIMIT){ best = b; lo = q; } else hi = q;
+    }
+    return best;
+  }
+  throw new Error('Too many photos for 980 KB. Make two files.');
+}
+$('make').onclick = async () => {
+  if (!photos.length){ $('status').textContent = 'Please add photos first.'; return; }
+  stale(); $('make').disabled = true; $('status').textContent = 'Creating… please wait';
+  await new Promise(r => setTimeout(r, 50));
+  try {
+    const format = $('format').value;
+    const items = photos.map(cropped);
+    if ($('useCover').checked) items.unshift(cover());
+    const blob = await fit(format, items);
+    const ext = format === 'pdf' ? 'pdf' : 'jpg';
+    const name = ($('fname').value.trim().replace(/[\\/:*?"<>|]/g, '') || 'Photos') + '.' + ext;
+    if (outURL) URL.revokeObjectURL(outURL);
+    outURL = URL.createObjectURL(blob);
+    outFile = new File([blob], name, {type: blob.type});
+    $('download').href = outURL; $('download').download = name;
+    $('download').classList.remove('hide');
+    if (ext === 'jpg'){ $('preview').src = outURL; $('preview').classList.remove('hide'); }
+    if (navigator.canShare && navigator.canShare({files:[outFile]})) $('share').classList.remove('hide');
+    $('status').textContent = `✅ Ready: ${name} — ${(blob.size/1000).toFixed(0)} KB`;
+  } catch (err){ $('status').textContent = '❌ ' + err.message; }
+  $('make').disabled = false;
+};
+$('download').onclick = async e => {
+  if (!saver) return;
+  e.preventDefault();
+  try { await saver.save({filename: outFile.name, data: outFile}); }
+  catch { $('status').textContent = '❌ Not saved. Tap Download again.'; }
+};
+$('share').onclick = () => navigator.share({files:[outFile]}).catch(() => {});
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>

@@ -1,0 +1,1 @@
+{"name": "Photo PDF", "short_name": "Photo PDF", "start_url": "./", "display": "standalone", "background_color": "#eef2f5", "theme_color": "#075e54", "icons": [{"src": "icon.png", "sizes": "512x512", "type": "image/png"}]}

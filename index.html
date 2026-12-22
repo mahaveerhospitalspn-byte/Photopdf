@@ -30,10 +30,10 @@ label{font-size:13px;font-weight:600}
 #modal{position:fixed;inset:0;background:#000e;display:none;flex-direction:column;align-items:center;justify-content:center;z-index:9;padding:10px}
 #stage{position:relative;touch-action:none;user-select:none}
 #stage canvas{display:block}
-#clip{position:absolute;inset:0;overflow:hidden}
-#box{position:absolute;border:2px solid #fff;box-shadow:0 0 0 2000px #0008;cursor:move}
-.h{position:absolute;width:34px;height:34px;border-radius:50%;background:#25d366;border:3px solid #fff}
-#modal .row{display:flex;gap:8px;margin-top:22px}
+#over{position:absolute;left:0;top:0;overflow:visible}
+#over polygon{fill:#25d36633;stroke:#25d366;stroke-width:2}
+#over circle{fill:#25d36688;stroke:#fff;stroke-width:3;touch-action:none;cursor:grab}
+#modal .row{display:flex;gap:8px;margin-top:8px}
 #status{font-size:14px;margin-top:8px;font-weight:600}
 #preview{max-width:100%;max-height:420px;display:block;margin:8px auto;border:1px solid #ccc}
 .hide{display:none!important}
@@ -80,13 +80,17 @@ label{font-size:13px;font-weight:600}
 </main>
 
 <div id="modal">
-  <div id="stage">
-    <div id="clip"><div id="box"></div></div>
-  </div>
+  <div id="hint" style="color:#fff;font-size:14px;text-align:center;margin-bottom:20px">Drag the 4 dots to the page corners</div>
+  <div id="stage"><svg id="over"><polygon/></svg></div>
+  <select id="filter" style="max-width:320px;margin-top:22px">
+    <option value="none">Original colours</option>
+    <option value="colour">Scanner – colour (white paper)</option>
+    <option value="bw">Scanner – black &amp; white</option>
+  </select>
   <div class="row">
     <button id="cancel">Cancel</button>
     <button id="reset">Full photo</button>
-    <button id="apply" class="primary">✔ Crop</button>
+    <button id="apply" class="primary">✔ Done</button>
   </div>
 </div>
 
@@ -127,10 +131,70 @@ function canvas(w, h){
   x.imageSmoothingQuality = 'high';
   return c;
 }
+const FULL = () => [[0,0],[1,0],[1,1],[0,1]];     // top-left, top-right, bottom-right, bottom-left
+function flatten(p){
+  const s = p.src, q = p.quad.map(([x,y]) => [x*s.width, y*s.height]);
+  if (p.quad.every((v,i) => v[0] === FULL()[i][0] && v[1] === FULL()[i][1])){
+    const c = canvas(s.width, s.height); c.getContext('2d').drawImage(s, 0, 0); return c;
+  }
+  const len = (a,b) => Math.hypot(q[a][0]-q[b][0], q[a][1]-q[b][1]);
+  let W = Math.max(len(0,1), len(3,2)), H = Math.max(len(0,3), len(1,2));
+  const k = Math.min(1, 2400/Math.max(W,H));
+  const out = canvas(W*k, H*k); W = out.width; H = out.height;
+  // projective mapping from the flat page back to the four corners
+  const [[x0,y0],[x1,y1],[x2,y2],[x3,y3]] = q;
+  const dx1 = x1-x2, dy1 = y1-y2, dx2 = x3-x2, dy2 = y3-y2, dx3 = x0-x1+x2-x3, dy3 = y0-y1+y2-y3;
+  const den = dx1*dy2 - dx2*dy1;
+  const g = (dx3*dy2 - dx2*dy3)/den, h = (dx1*dy3 - dx3*dy1)/den;
+  const a = x1-x0+g*x1, b = x3-x0+h*x3, d = y1-y0+g*y1, e = y3-y0+h*y3;
+  const sw = s.width, sh = s.height, src = s.getContext('2d').getImageData(0,0,sw,sh).data;
+  const ctx = out.getContext('2d'), img = ctx.createImageData(W,H), dst = img.data;
+  for (let y = 0, o = 0; y < H; y++){
+    const v = (y+.5)/H;
+    for (let x = 0; x < W; x++, o += 4){
+      const u = (x+.5)/W, w = g*u + h*v + 1;
+      const X = Math.max(0, Math.min(sw-1.001, (a*u+b*v+x0)/w - .5));
+      const Y = Math.max(0, Math.min(sh-1.001, (d*u+e*v+y0)/w - .5));
+      const ix = X|0, iy = Y|0, fx = X-ix, fy = Y-iy, i = (iy*sw+ix)*4, j = i+sw*4;
+      for (let c = 0; c < 3; c++)
+        dst[o+c] = (src[i+c]*(1-fx) + src[i+4+c]*fx)*(1-fy) + (src[j+c]*(1-fx) + src[j+4+c]*fx)*fy;
+      dst[o+3] = 255;
+    }
+  }
+  ctx.putImageData(img,0,0); return out;
+}
+/* Removes shadows: estimate the paper brightness around each spot and divide by it. */
+function scanFilter(c, mode){
+  const W = c.width, H = c.height, k = Math.min(1, 160/Math.max(W,H));
+  const small = canvas(W*k, H*k), sx = small.getContext('2d');
+  sx.drawImage(c, 0, 0, small.width, small.height);
+  const w = small.width, h = small.height, d = sx.getImageData(0,0,w,h).data;
+  const lum = new Float32Array(w*h).map((_,i) => .3*d[i*4] + .59*d[i*4+1] + .11*d[i*4+2]);
+  const pass = (src, r, fn) => src.map((_,i) => {
+    const x = i%w, y = i/w|0, vals = [];
+    for (let yy = Math.max(0,y-r); yy <= Math.min(h-1,y+r); yy++)
+      for (let xx = Math.max(0,x-r); xx <= Math.min(w-1,x+r); xx++) vals.push(src[yy*w+xx]);
+    return fn(vals);
+  });
+  const bg = pass(pass(lum, 4, v => Math.max(...v)), 4, v => v.reduce((a,b) => a+b, 0)/v.length);
+  const ctx = c.getContext('2d'), img = ctx.getImageData(0,0,W,H), p = img.data;
+  for (let y = 0, o = 0; y < H; y++){
+    const Y = Math.min(h-1.001, y*h/H), iy = Y|0, fy = Y-iy;
+    for (let x = 0; x < W; x++, o += 4){
+      const X = Math.min(w-1.001, x*w/W), ix = X|0, fx = X-ix, i = iy*w+ix;
+      const paper = Math.max(40, (bg[i]*(1-fx)+bg[i+1]*fx)*(1-fy) + (bg[i+w]*(1-fx)+bg[i+w+1]*fx)*fy);
+      const gain = 255/paper;
+      if (mode === 'bw'){
+        const g = (.3*p[o] + .59*p[o+1] + .11*p[o+2])*gain;
+        p[o] = p[o+1] = p[o+2] = (g-90)*255/135;
+      } else for (let j = 0; j < 3; j++) p[o+j] = (p[o+j]*gain-35)*255/190;
+    }
+  }
+  ctx.putImageData(img,0,0);
+}
 function cropped(p){
-  const r = p.crop, s = p.src;
-  const c = canvas(r.w * s.width, r.h * s.height);
-  c.getContext('2d').drawImage(s, r.x*s.width, r.y*s.height, r.w*s.width, r.h*s.height, 0, 0, c.width, c.height);
+  const c = flatten(p);
+  if (p.filter !== 'none') scanFilter(c, p.filter);
   return c;
 }
 function thumb(p){
@@ -158,7 +222,7 @@ function render(){
     d.className = 'card'; d.draggable = true;
     d.innerHTML = `<img src="${p.thumb}" alt="Photo ${i+1}">
       <select aria-label="Position">${photos.map((_, n) => `<option value="${n}" ${n===i?'selected':''}>Position ${n+1}</option>`).join('')}</select>
-      <div class="tools"><button title="Move earlier">⬅️</button><button title="Crop">✂️</button><button title="Move later">➡️</button>
+      <div class="tools"><button title="Move earlier">⬅️</button><button title="Scan and crop">📄</button><button title="Move later">➡️</button>
       <button title="Rotate">🔄</button><span></span><button title="Delete">🗑️</button></div>`;
     const b = d.querySelectorAll('button');
     b[0].onclick = () => move(i, i-1);
@@ -176,9 +240,9 @@ function render(){
   $('clear').classList.toggle('hide', !photos.length);
 }
 function rotate(p){
-  const s = cropped(p), c = canvas(s.height, s.width), x = c.getContext('2d');
+  const s = flatten(p), c = canvas(s.height, s.width), x = c.getContext('2d');
   x.translate(c.width, 0); x.rotate(Math.PI/2); x.drawImage(s, 0, 0);
-  p.src = c; p.crop = {x:0, y:0, w:1, h:1}; thumb(p); stale(); render();
+  p.src = c; p.quad = FULL(); thumb(p); stale(); render();
 }
 $('files').onchange = async e => {
   const files = [...e.target.files]; e.target.value = ''; stale();
@@ -186,7 +250,7 @@ $('files').onchange = async e => {
   for (let i = 0; i < files.length; i++){
     $('loadStatus').textContent = `Loading ${i+1} of ${files.length}…`;
     try {
-      const p = {src: await load(files[i]), crop:{x:0, y:0, w:1, h:1}};
+      const p = {src: await load(files[i]), quad: FULL(), filter: 'none'};
       thumb(p); photos.push(p); render();
     } catch (err) { bad.push(`${files[i].name} (${err.message})`); }
   }
@@ -194,52 +258,53 @@ $('files').onchange = async e => {
 };
 $('clear').onclick = () => { photos = []; $('loadStatus').textContent = ''; stale(); render(); };
 
-/* ---------- crop ---------- */
-let cur = null, rect = null, view = null, drag = null;
-const box = $('box');
-['nw','ne','sw','se'].forEach(k => {
-  const h = document.createElement('div'); h.className = 'h'; h.dataset.k = k;
-  h.style[k[0]==='n'?'top':'bottom'] = '-17px';
-  h.style[k[1]==='w'?'left':'right'] = '-17px';
-  box.appendChild(h);
-});
-// handles sit outside the clipped shade, so give the clip a visible overflow for them
-$('clip').style.overflow = 'visible';
-$('modal').style.overflow = 'hidden';
+/* ---------- scan and crop ---------- */
+let cur = null, quad = null, view = null, active = -1;
+const svg = $('over'), NS = 'http://www.w3.org/2000/svg';
 function openCrop(i){
-  cur = photos[i]; rect = {...cur.crop};
+  cur = photos[i]; quad = cur.quad.map(v => [...v]); $('filter').value = cur.filter;
   $('modal').style.display = 'flex';
-  const s = cur.src, k = Math.min((innerWidth-50)/s.width, (innerHeight-140)/s.height);
+  const s = cur.src, k = Math.min((innerWidth-50)/s.width, (innerHeight-200)/s.height);
   view = canvas(s.width*k, s.height*k);
   view.getContext('2d').drawImage(s, 0, 0, view.width, view.height);
   const old = $('stage').querySelector('canvas'); if (old) old.remove();
-  $('stage').prepend(view); paint();
+  $('stage').prepend(view);
+  svg.setAttribute('width', view.width); svg.setAttribute('height', view.height);
+  paint();
 }
 function paint(){
-  Object.assign(box.style, {left:rect.x*view.width+'px', top:rect.y*view.height+'px',
-    width:rect.w*view.width+'px', height:rect.h*view.height+'px'});
+  const pts = quad.map(([x,y]) => [x*view.width, y*view.height]);
+  svg.querySelector('polygon').setAttribute('points', pts.map(v => v.join(',')).join(' '));
+  svg.querySelectorAll('circle').forEach((c,i) => { c.setAttribute('cx', pts[i][0]); c.setAttribute('cy', pts[i][1]); });
 }
-box.onpointerdown = e => {
-  e.preventDefault(); box.setPointerCapture(e.pointerId);
-  drag = {k: e.target.dataset.k || 'move', x: e.clientX, y: e.clientY, r: {...rect}};
-};
-box.onpointermove = e => {
-  if (!drag) return;
-  const dx = (e.clientX-drag.x)/view.width, dy = (e.clientY-drag.y)/view.height, o = drag.r;
-  const cl = (v, a, b) => Math.max(a, Math.min(b, v)), min = .05;
-  if (drag.k === 'move') rect = {x:cl(o.x+dx, 0, 1-o.w), y:cl(o.y+dy, 0, 1-o.h), w:o.w, h:o.h};
-  else {
-    let x1 = o.x, y1 = o.y, x2 = o.x+o.w, y2 = o.y+o.h;
-    if (drag.k[1]==='w') x1 = cl(x1+dx, 0, Math.max(0, x2-min)); else x2 = cl(x2+dx, Math.min(1, x1+min), 1);
-    if (drag.k[0]==='n') y1 = cl(y1+dy, 0, Math.max(0, y2-min)); else y2 = cl(y2+dy, Math.min(1, y1+min), 1);
-    rect = {x:x1, y:y1, w:x2-x1, h:y2-y1};
-  }
-  paint();
-};
-box.onpointerup = box.onpointercancel = () => drag = null;
+for (let i = 0; i < 4; i++){
+  const c = document.createElementNS(NS, 'circle');
+  c.setAttribute('r', 17); svg.appendChild(c);
+  c.onpointerdown = e => { e.preventDefault(); active = i; c.setPointerCapture(e.pointerId); };
+  c.onpointermove = e => {
+    if (active !== i) return;
+    const r = svg.getBoundingClientRect();
+    quad[i] = [Math.max(0, Math.min(1, (e.clientX-r.left)/r.width)), Math.max(0, Math.min(1, (e.clientY-r.top)/r.height))];
+    paint();
+  };
+  c.onpointerup = c.onpointercancel = () => active = -1;
+}
+function convex(q){
+  return q.every((a,i) => { const b = q[(i+1)%4], c = q[(i+2)%4];
+    return (b[0]-a[0])*(c[1]-b[1]) - (b[1]-a[1])*(c[0]-b[0]) > .001; });
+}
 $('cancel').onclick = () => $('modal').style.display = 'none';
-$('reset').onclick = () => { rect = {x:0, y:0, w:1, h:1}; paint(); };
-$('apply').onclick = () => { cur.crop = rect; thumb(cur); $('modal').style.display = 'none'; stale(); render(); };
+$('reset').onclick = () => { quad = FULL(); paint(); };
+$('apply').onclick = () => {
+  if (!convex(quad)){ $('hint').textContent = '⚠️ Corners are crossed. Place each on its own page corner.'; return; }
+  cur.quad = quad; cur.filter = $('filter').value;
+  $('hint').textContent = 'Straightening…';
+  setTimeout(() => {
+    thumb(cur); $('modal').style.display = 'none';
+    $('hint').textContent = HINT; stale(); render();
+  }, 30);
+};
+const HINT = $('hint').textContent;
 
 /* ---------- cover ---------- */
 $('useCover').onchange = e => { $('coverBox').classList.toggle('hide', !e.target.checked); stale(); };
